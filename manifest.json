@@ -1,0 +1,10 @@
+{
+  "name": "Forward Operator",
+  "short_name": "FwdOp",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0b0f0c",
+  "theme_color": "#0b0f0c",
+  "orientation": "portrait",
+  "icons": []
+}
