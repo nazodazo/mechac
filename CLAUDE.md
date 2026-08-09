@@ -8,13 +8,22 @@ FORWARD OPERATOR — standalone spinoff of WARCLOCK (`../mechab`), set years aft
 
 Past the movement skeleton now — a working survival/crafting/production loop, a generated 80×80 world with real elevation, and a buildable motorbike. No enemies, no combat depth beyond a placeholder auto-aim dummy target, no hub scene.
 
-- `index.html` — the entire game: iso grid render, terrain/elevation generation, survival meters, drone recon, crafting/fire/farming, the motorbike, weapon, all rendering. One `<script>` IIFE, several thousand lines, organized into `// ----------`-delimited sections in a fixed dependency order (see below).
-- `manifest.json` / `sw.js` — PWA shell, network-first with cache fallback. **Bump `VERSION` in `sw.js` on any file change** or clients keep serving stale assets.
-- `assets/sprites/` — source GIFs from PixelLab (8-directional astronaut walk cycles), kept for reference/regeneration. Not loaded at runtime — see sprite pipeline below.
+- `index.html` — the simulation: player state, movement, survival, crafting, the run loop, weapon/turrets, all rendering and UI. One `<script>` IIFE organized into `// ----------`-delimited sections in a fixed dependency order (see below).
+- `js/config.js` — grid/hub/height constants. Loaded first; may reference nothing else.
+- `js/data.js` — `TERRAIN` + its per-type tables, `NODE` + counts/colors/vision. Pure lookup data.
+- `js/tech.js` — the industrialization tree (`TECH`, `TECH_ORDER`, `ERA_NAME`). Pure data; unlock state lives in the sim.
+- `js/worldgen.js` — `mulberry32` + the ordered terrain generation passes and `buildWorld()`. Pure functions over arrays.
+- `manifest.json` / `sw.js` — PWA shell, network-first with cache fallback. **Bump `VERSION` in `sw.js` on any file change** or clients keep serving stale assets, and **add any new file to `ASSETS`** — that list is now load-bearing for a cold offline start.
+- `assets/sprites/*.png` — the eight 8-frame walk strips, loaded at runtime.
+- `assets/sprites/*.gif` — original PixelLab sources, kept for regeneration only. Not loaded.
+
+**Load order is a dependency order:** `config.js` → `data.js` → `tech.js` → `worldgen.js` → the inline IIFE. These are *classic* scripts, not modules: a top-level `const` in one is visible to the next via the shared global lexical scope, and the IIFE resolves those names from its enclosing scope. Adding a file means adding a `<script src>` in the right position **and** an `ASSETS` entry in `sw.js`.
+
+⚠️ **Opening `index.html` via `file://` no longer works** — the split into `<script src>` files means it must be served. Use `python -m http.server 8791`, which the service worker required anyway.
 
 ## Running / testing
 
-Open `index.html` directly in a browser for quick checks, or serve the folder over http(s) for the service worker to register (SW requires a real origin, not `file://`): `python -m http.server 8791`. No install/build/lint/test command exists.
+Serve the folder over http(s) — `python -m http.server 8791`. This is now mandatory, not just for the service worker: the game is split across `<script src>` files, so `file://` gives a blank screen. No install/build/lint/test command exists.
 
 **Syntax-check without a browser**: the script can't just be piped to `node` (it references DOM globals), but a quick validity check works —
 ```
@@ -53,34 +62,54 @@ Crafting is **data-driven**: a `RECIPES` table (`{cost:{...}}`) plus generic `ca
 
 ## Persistence
 
-`localStorage` under a versioned `SAVE_KEY` (currently `fwdop_save_v3`), saved on a 5s interval and `visibilitychange`, loaded once at startup with no offline/elapsed-time decay applied (state only moves while the sim loop runs). **Bump the version suffix whenever the save shape changes or generated-world state (terrain, `GRID` size) changes** — an old save's node/fire/plot coordinates are meaningless against regenerated terrain, and the version bump is what forces a clean slate instead of `loadState()` silently applying stale positions.
+`localStorage` under a versioned `SAVE_KEY` (currently `fwdop_save_v5`), saved on a 5s interval and `visibilitychange`, loaded once at startup with no offline/elapsed-time decay applied (state only moves while the sim loop runs). **Bump the version suffix whenever the save shape changes or generated-world state (terrain, `GRID` size) changes** — an old save's node/fire/plot coordinates are meaningless against regenerated terrain, and the version bump is what forces a clean slate instead of `loadState()` silently applying stale positions.
+
+**Export/import** (`exportSave()`/`importSave()`, hub-page buttons) writes and reads the exact `saveState()` payload as a `.json` file. This exists because iOS Safari evicts script-writable storage from home-screen PWAs that go unopened — progress loss is platform behaviour we can't prevent, so the answer is an escape hatch. Import writes to `localStorage` then calls `location.reload()` rather than applying in place: `loadState()` does `fires.push(...)`/`plots.push(...)` onto live arrays, so running it twice in one session duplicates every fire and plot.
+
+Node and turret layout are now **seed-derived, not fixed** (`buildNodes(seed)`/`buildTurrets(seed)`, keyed off `runSeed`) — `loadState()` must call both to rebuild the current run's layout *before* applying the saved positional `spotted`/`collected`/`hp`/`alive` flags, or the flags land on the wrong run's nodes with no error, just silently wrong-looking loot. Any new persisted state must be declared before the `loadState()` call site, or its variable is still in the temporal dead zone when `loadState()` runs.
 
 ## Sprite pipeline
 
-Player sprites are **inlined as base64 PNG strips directly in `index.html`** (the `SPRITE_SHEETS` object near the top of the `<script>` block) — keeps the "single self-contained file, no external deps" constraint while still allowing manual per-tick frame control (GIFs can't be paused/scrubbed by our own sim loop). Only the operator has real sprite art; every other entity (nodes, fires, plots, the drone, the bike) draws as a plain canvas shape.
+Player sprites are **real PNG strips in `assets/sprites/<dir>.png`**, 8 frames laid out horizontally at 88×88 each (704×88 per strip), loaded by name from `SPRITE_DIRS`. They were previously inlined as base64 data URIs, which cost **57% of `index.html`'s bytes for one character** — the whole reason the "single self-contained file" rule got relaxed. Sprites are strips rather than GIFs so the sim loop can scrub frames per tick, which a GIF can't do. Only the operator has real sprite art; every other entity (nodes, fires, plots, turrets, the drone, the bike) draws as a plain canvas shape.
 
 To regenerate after producing new GIFs in `assets/sprites/`:
 1. Extract frames: `ffmpeg -i <name>.gif frames/<dir>/f%02d.png` per direction.
-2. Pack each direction into one horizontal strip: `ffmpeg -i frames/<dir>/f%02d.png -filter_complex "tile=8x1" strips/<dir>.png`.
-3. Base64-encode each strip and rebuild the `SPRITE_SHEETS` object in `index.html` (8 keys: `north`, `north-east`, `east`, `south-east`, `south`, `south-west`, `west`, `north-west`).
+2. Pack each direction into one horizontal strip: `ffmpeg -i frames/<dir>/f%02d.png -filter_complex "tile=8x1" assets/sprites/<dir>.png`.
+3. Keep the 8 filenames exactly: `north`, `north-east`, `east`, `south-east`, `south`, `south-west`, `west`, `north-west`.
 4. Bump `VERSION` in `sw.js`.
 
-`drawSprite()` reads frame `Math.floor(animT * FPS_WALK) % SPRITE_FRAMES` — `animT` only accumulates while `P.moving` is true, so the walk-cycle **freezes on the idle frame when stopped**. `vecToDir()` converts the grid-space movement vector through the same iso transform `gridToScreen` uses before reading the compass angle — sprites are labeled by **screen-space** compass, not grid-space.
+`drawSprite()` reads frame `Math.floor(animT * FPS_WALK) % SPRITE_FRAMES` — `animT` only accumulates while `P.moving` is true, so the walk-cycle **freezes on the idle frame when stopped**. It also guards on `img.complete && img.naturalWidth`, so a frame drawn before a strip finishes loading is skipped rather than throwing. `vecToDir()` converts the grid-space movement vector through the same iso transform `gridToScreen` uses before reading the compass angle — sprites are labeled by **screen-space** compass, not grid-space.
 
-Same constraint as WARCLOCK: no build step, fully self-contained HTML (inline `<style>`/`<script>`), no external deps, no bundler.
+Still no build step, no bundler, no external/runtime dependencies — but no longer a single file. Assets and code live beside `index.html` and are loaded by relative path.
 
 ## UI constraints (inherited from WARCLOCK)
 
 - Fixed mobile-first viewport: `#device` capped `max-width:460px; max-height:960px`, `overflow:hidden` — instrument-panel layout, not scrolling/responsive.
 - Monospace-only UI font, small type scale, all-caps/letter-spaced HUD labels.
 - Color tokens as CSS custom properties on `:root`.
-- The action-button column (bottom-right) can show up to ~16 possible buttons; only the currently-valid subset renders (see the action-button pattern above), which is what keeps this workable on a fixed-width panel.
+- The action-button column (bottom-right) holds 34 possible buttons (22 static + 12 generated tech tiers); only the currently-valid subset renders (see the action-button pattern above), which is what keeps this workable on a fixed-width panel. It is an unbounded upward stack anchored at `bottom:108px` and collides with `#sprintBtn` past ~8 simultaneously visible — that ceiling, not the total, is the real constraint.
 
-## Known temporary state
+## Run loop: hub / deploy / extract
 
-A debug keybind (`Z` — instant-spawns a fueled bike at the operator, bypassing the 20-salvage build grind) is marked `// TEMP DEBUG` in the keydown handler and should be stripped before this is considered shippable.
+The hub is a fixed 9×9 zone at map center (`inHub(gx,gy)`, `HUB_LO/HUB_HI` — the same box `buildWorld()` flattens and resource-node placement excludes). `runState` ("hub" | "field") gates the loop: **DEPLOY** (hub-only) increments `runSeed` and calls `buildNodes(seed)`/`buildTurrets(seed)` to reshuffle that run's loot and defenses; **EXTRACT** (hub-only, field runState) moves all of `inventory` into the weightless `banked` store and returns to `runState:"hub"`. The load-bearing line is in `nearestCollectible()`: it returns `null` unless `runState==="field"`, so collection is dead both before deploying and after extracting — that's what makes EXTRACT actually *end* the run instead of being a free repeatable bank button. `collapse()` also resets `runState` to `"hub"`, so dying is strictly worse than extracting (same run-ending consequence, minus the loot) and can never be a strategy.
+
+Terrain stays fixed across runs (same seeds every load, so the map itself stays learnable); only node/turret layout reseeds. Node `tier` (1/2/3, by distance from hub center) scales both collect yield and turret placement — turrets are built from already-placed tier-2+ SALVAGE/FUEL nodes rather than an independent sampler, so danger and reward are guaranteed to share ground.
+
+The action-button column pages between "field" and "hub" sets via `actionMode` (toggled by `hubBtn`, forced back to `"field"` whenever `!inHub(P)`) rather than a modal — the column already overflows past ~8 simultaneously-visible buttons, and hub/field action sets are otherwise almost entirely disjoint.
+
+## The industrialization tree
+
+`TECH` (`js/tech.js`) is 12 tiers across 5 eras, ending in `launch` — the win condition, which sets `won` and draws a screen-space banner in `render()` after `ctx.restore()`. The sim keeps running underneath: LAUNCH is an ending, not a hard stop.
+
+Definitions are pure data; unlock state is `techDone` in the sim. **Effects are read at their point of use via `techUnlocked("id")`, never applied as mutations at purchase time** — so the only thing that has to persist correctly is the done-set, and a tier can't get "lost" to a load-ordering bug. The one exception is `applyTechBuildEffect()`, for tiers that place something in the world (WORKSHOP's eternal hub fire, guarded against double-push since `loadState` restores `fires` too).
+
+Tiers are bought with `banked`, never carried `inventory` — `canAfford`/`payCost` take an optional `store` param for this (default `inventory`).
+
+**Tech buttons are generated from `TECH` at startup**, appended to `#actions`, with `ACTIONS` entries pushed before the binding loop. 12 tiers would overflow the column, but a tier only renders when prerequisites are met AND it's affordable AND it isn't built — in practice 0–4 at once, so the existing `valid()` pattern does the paging for free. Because the column only ever shows what's buyable *right now*, the `techNext` HUD line is what makes the tree plannable: it names the next frontier tier and its cost.
+
+Adding a tier = one `TECH` entry + (if it has a mechanical effect) one `techUnlocked("id")` read at the relevant site. No UI wiring. Keep `label` ≤ ~11 chars or it wraps in the 76px column.
 
 ## Open design questions (unresolved, see vision doc)
 
-- Environment-vs-invasion balance (constant countdown vs. rare event) — still open; no enemies/threat exist yet.
+- Environment-vs-invasion balance (constant countdown vs. rare event) — partially addressed: dormant turrets (wake on LOS+range, guard tier-2+ salvage/fuel sites) plus retuned contamination give the environment real teeth, but there's still no invasion clock or stray-AI disposition system.
 - One-way vs. bidirectional link between this game's blueprint extraction and WARCLOCK's `bench.html` discovery tree — default assumption is one-way (lore only), not attempted mechanically yet.
