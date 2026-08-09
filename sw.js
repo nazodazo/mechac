@@ -1,4 +1,4 @@
-const VERSION = "fwdop-v15";
+const VERSION = "fwdop-v16";
 const CACHE = VERSION;
 
 // Everything needed to boot offline. The four js/ files are classic scripts loaded in
